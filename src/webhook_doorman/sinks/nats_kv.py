@@ -59,6 +59,10 @@ MAX_KEY_BYTES = 1024
 #: How much of a refused key is quoted back in the error. Producer-supplied, so kept short.
 _KEY_ECHO_CHARS = 80
 
+#: How much of the server's own error text reaches a stored reason or a log line. It quotes the
+#: subject, so it carries a producer-chosen key; bounded like an HTTP sink's response excerpt.
+_SERVER_TEXT_CHARS = 200
+
 
 def check_key(rendered: str) -> str | None:
     """Why `rendered` is not a usable KV key, or None if it is.
@@ -229,7 +233,7 @@ class NatsKvSink_:
         return await asyncio.wait_for(connect, timeout=self.timeout * 2 * len(servers) + 1)
 
     async def _on_error(self, exc: Exception) -> None:
-        text = str(exc)
+        text = str(exc)[:_SERVER_TEXT_CHARS]
         if "permissions violation" in text.lower():
             self._violation = (time.monotonic(), text)
         # The class name and the server's text. Neither carries a credential: nats-py's errors
@@ -268,7 +272,8 @@ class NatsKvSink_:
         if isinstance(exc, jerr.APIError):
             # The server refused the request itself (a sealed stream, a value over max_msg_size).
             return PermanentSinkError(
-                f"{self.name}: JetStream refused the write: {exc.description or name}",
+                f"{self.name}: JetStream refused the write: "
+                f"{(exc.description or name)[:_SERVER_TEXT_CHARS]}",
                 latency_ms=latency,
             )
         if isinstance(exc, nerr.MaxPayloadError):

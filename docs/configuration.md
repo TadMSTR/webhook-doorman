@@ -122,6 +122,10 @@ value that is not a JSON object carrying the field (written by something else, o
 guard was configured) is overwritten once. An event without a numeric `monotonic_field` is a
 permanent failure, not an unguarded write.
 
+**Use `tls://` when the NATS server is on another host.** `nats://` is plaintext, and the
+connection carries the password. The examples use `nats://nats:4222` because there the server is
+a container on the same Docker network as doorman.
+
 **Failures.** No server, a timeout, a missing bucket or JetStream unavailable is retried. Bad
 credentials, a permissions violation, a refused key or a value over the server's size limit is
 permanent. Connect and request timeouts are `delivery.timeout_seconds`. The connection is opened

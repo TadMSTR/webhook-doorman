@@ -367,6 +367,18 @@ class TestErrorTranslation:
         assert isinstance(result, PermanentSinkError)
         assert "permissions violation" in str(result)
 
+    def test_server_text_is_bounded_in_the_reason_and_the_log(self, capsys):
+        sink = unit_sink()
+        started = time.monotonic()
+        long = 'nats: permissions violation for publish to "$KV.b.' + "k" * 5000 + '"'
+        asyncio.run(sink._on_error(nats.errors.Error(long)))
+        result = sink._translate(nats.errors.TimeoutError(), started - 1)
+        assert isinstance(result, PermanentSinkError)
+        assert len(str(result)) < 300
+        assert "k" * 300 not in capsys.readouterr().out
+        api = sink._translate(nats.js.errors.BadRequestError(description="d" * 5000), started)
+        assert len(str(api)) < 300
+
     def test_an_old_violation_does_not_make_a_timeout_permanent(self):
         sink = unit_sink()
         sink._violation = (time.monotonic() - 60, "nats: permissions violation for publish to x")
