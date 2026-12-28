@@ -223,6 +223,103 @@ def parse_grafana(payload: Any, headers: Mapping[str, str]) -> ParsedEvent:
     )
 
 
+def parse_gitea(payload: Any, headers: Mapping[str, str]) -> ParsedEvent:
+    """Parse a Gitea webhook: commit `status` and `push` in detail, anything else in outline.
+
+    The event name comes from the delivery headers, never the payload. `X-Gitea-Event-Type` is
+    preferred because it is the specific one: Gitea sends `X-Gitea-Event: pull_request` for a
+    PR's label change and `X-Gitea-Event-Type: pull_request_label` alongside it.
+
+    **A `status` event names no branch.** It carries a sha, a context and a state, and nothing
+    else ties it to a ref, so a branch's CI state needs `push` (which sha a branch points at) and
+    `status` (what state that sha is in), joined by whoever reads them. This parser exposes both
+    halves; it does not try to join them.
+
+    Every value here is producer-supplied, structure included: a repository is named by whoever
+    created it, a status context by whatever CI posted it. They are all named untrusted. Fields
+    keep the type they arrive with, and one of the wrong type is dropped rather than coerced: a
+    sink that compares `status_id` numerically must not be handed the string `"9"`.
+    """
+    event = headers.get("x-gitea-event-type") or headers.get("x-gitea-event") or "webhook"
+    if not isinstance(payload, dict):
+        return ParsedEvent(event, "unparseable Gitea payload", actionable=False)
+
+    repo = _text(_dig(payload, "repository", "full_name"))
+
+    if event == "status":
+        sha = _text(payload.get("sha"))
+        state = _text(payload.get("state"))
+        context = _text(payload.get("context"))
+        return ParsedEvent(
+            event_type=event,
+            summary=f"[{repo or 'unknown'}] {context or 'status'} {state or '?'} on {sha[:12]}",
+            context={
+                "repo": repo,
+                "sha": sha,
+                "state": state,
+                "context": context,
+                "target_url": _text(payload.get("target_url")),
+                "description": _text(payload.get("description")),
+                "status_id": _integer(payload.get("id")),
+                "updated_at": _text(payload.get("updated_at")) or _text(payload.get("created_at")),
+                "sender": _text(_dig(payload, "sender", "login")),
+            },
+            # `status_id` is left out only because it is a number or None by construction, and
+            # fencing applies to text.
+            untrusted_fields=[
+                "summary",
+                "repo",
+                "sha",
+                "state",
+                "context",
+                "target_url",
+                "description",
+                "updated_at",
+                "sender",
+            ],
+        )
+
+    if event == "push":
+        ref = _text(payload.get("ref"))
+        # Empty for a tag push, so a `head.<repo>.<branch>` key template renders a key with an
+        # empty token and is refused, rather than writing a tag under a branch's key.
+        branch = ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else ""
+        after = _text(payload.get("after"))
+        pusher = _text(_dig(payload, "pusher", "login")) or _text(
+            _dig(payload, "pusher", "username")
+        )
+        return ParsedEvent(
+            event_type=event,
+            summary=f"[{repo or 'unknown'}] push to {ref or '?'} at {after[:12]}",
+            context={
+                "repo": repo,
+                "ref": ref,
+                "branch": branch,
+                "after": after,
+                "before": _text(payload.get("before")),
+                "pusher": pusher,
+            },
+            untrusted_fields=["summary", "repo", "ref", "branch", "after", "before", "pusher"],
+        )
+
+    return ParsedEvent(
+        event_type=event,
+        summary=f"Gitea {event} on {repo or 'unknown'}",
+        context={"repo": repo},
+        untrusted_fields=["summary", "repo"],
+    )
+
+
+def _text(value: Any) -> str:
+    """`value` if it is a string, else empty. Never `str()` of a dict or a number."""
+    return value if isinstance(value, str) else ""
+
+
+def _integer(value: Any) -> int | None:
+    """`value` if it is a JSON integer, else None. `True` is an int in Python and is refused."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _dig(mapping: Any, *keys: str) -> Any:
     """Walk nested dicts, returning None the moment the path stops being a dict."""
     current = mapping
@@ -238,6 +335,7 @@ _PARSERS: dict[str, Parser] = {
     "github": parse_github,
     "vikunja": parse_vikunja,
     "grafana": parse_grafana,
+    "gitea": parse_gitea,
 }
 
 

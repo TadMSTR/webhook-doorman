@@ -8,6 +8,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] — unreleased
+
+A Gitea parser and a NATS key-value sink, so Gitea's commit statuses and branch pushes can be
+kept in a JetStream KV bucket that a dashboard reads without a Gitea token. Configs load
+unchanged, and the database schema is unchanged.
+
+### Added
+- **`gitea` parser** for the `status` and `push` events. `status` exposes `repo`, `sha`,
+  `state`, `context`, `target_url`, `description`, `status_id`, `updated_at` and `sender`.
+  `push` exposes `repo`, `ref`, `branch` (empty for a tag), `after`, `before` and `pusher`. Any
+  other Gitea event gets `repo` and a summary. The event name comes from `X-Gitea-Event-Type`,
+  then `X-Gitea-Event`, never the body. Every field is marked untrusted, and a field of the
+  wrong type is dropped rather than coerced. Gitea's `X-Gitea-Signature` is the existing
+  `hmac_sha256` strategy with `encoding: hex`, so no new strategy was needed.
+- **`nats_kv` sink.** One key per event in an existing JetStream KV bucket. `key_template` is
+  rendered and then validated: only `-/_=.a-zA-Z0-9`, no empty token, at most 1024 bytes, not
+  `_kv…`. A bad key is refused into the DLQ, never rewritten. The value is JSON built from
+  `value_fields`; there is no value template. An optional `monotonic_field` skips a put that is
+  not newer than the stored value, as one compare-and-set on the key's revision, so a retried
+  old status cannot overwrite a newer one. The sink **never creates the bucket**: a missing one
+  retries, then dead-letters. Credentials come from `user_env` and `password_env`. There is no
+  anonymous mode, so an unset one disables the sink, and a server URL carrying credentials is
+  refused at load. The README lists the NATS permissions the sink needs, traced against a real
+  server.
+- **`nats` extra** (`pip install 'webhook-doorman[nats]'`, nats-py 2.17+). A config with a
+  `nats_kv` sink and no extra fails at load. The image includes it.
+- **`webhook_doorman_sink_stale_total{sink}`**: monotonic skips. Non-zero means deliveries
+  arrive out of order.
+- `DeliveryOutcome.note`, logged on `delivery_ok`. A sink uses it to say why a successful
+  delivery did less than a plain send (`stale: kept rev 4`).
+
+### Changed
+- `Engine.stop()` calls `aclose()` on any sink that has one, so a sink holding its own
+  connection releases it at shutdown. A sink whose close raises is logged and skipped.
+- `build_sink` takes the delivery timeout, for sinks that open their own connection.
+- CI runs the `nats_kv` integration tests against a pinned, checksum-verified `nats-server`
+  (v2.12.6) and fails if the binary is missing. The image verification asserts that `nats`
+  imports.
+
+### Security
+- **opentelemetry 1.45.1 → 1.45.2** in `uv.lock` (the API, SDK and the 0.66b2 instrumentation
+  that moves with them), for CVE-2026-126360 in `opentelemetry-api`. It is the `[otel]` extra, so
+  the image ships it. A patch bump only. The 1.46 line stays with Dependabot.
+
+### Fixed
+- `tests/test_tracing.py` reset the logs provider through `opentelemetry._logs._internal`, which
+  opentelemetry 1.46 removed: the API moved to `opentelemetry.logs`. The test job installs from
+  the declared ranges, so it picked up 1.46 and failed. It now imports from either layout.
+
 ## [0.7.1] — 2026-11-06
 
 A content-safety fix for Apprise's Markdown mode, a filter fix, and publish-pipeline
@@ -638,6 +687,7 @@ First release. Security-audited before tagging: one Medium finding, resolved bel
   redacted before storage, collapsing every event onto one dedup id and silently discarding all
   but the first.
 
+[0.8.0]: https://github.com/TadMSTR/webhook-doorman/releases/tag/v0.8.0
 [0.7.1]: https://github.com/TadMSTR/webhook-doorman/releases/tag/v0.7.1
 [0.7.0]: https://github.com/TadMSTR/webhook-doorman/releases/tag/v0.7.0
 [0.6.0]: https://github.com/TadMSTR/webhook-doorman/releases/tag/v0.6.0

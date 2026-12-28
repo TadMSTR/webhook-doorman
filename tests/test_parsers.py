@@ -214,3 +214,159 @@ class TestRegistry:
             assert parse("temp-test", b"{}", {}).event_type == "t"
         finally:
             _PARSERS.pop("temp-test", None)
+
+
+# Invented deliveries in the shape Gitea 1.27 documents for the `status` and `push` events
+# (webhooks reference, "repository events"). Trimmed to the fields a parser could read, plus a
+# few it must ignore. Not captured from a live server; the README says so.
+GITEA_STATUS = {
+    "id": 4211,
+    "sha": "9f2c1e0b7a6d5c4b3a2918e7d6c5b4a3f2e1d0c9",
+    "context": "ci/woodpecker/push/woodpecker",
+    "description": 'Pipeline "build" — passed',
+    "target_url": "https://ci.example.invalid/repos/3/pipeline/18/1",
+    "state": "success",
+    "created_at": "2026-12-26T10:00:00Z",
+    "updated_at": "2026-12-26T10:02:13Z",
+    "repository": {"id": 3, "name": "widgets", "full_name": "acme/widgets"},
+    "sender": {"id": 9, "login": "ci-bot"},
+    "commit": {"id": "9f2c1e0b7a6d5c4b3a2918e7d6c5b4a3f2e1d0c9"},
+    "branches": [],
+}
+
+GITEA_PUSH = {
+    "ref": "refs/heads/main",
+    "before": "1111111111111111111111111111111111111111",
+    "after": "9f2c1e0b7a6d5c4b3a2918e7d6c5b4a3f2e1d0c9",
+    "compare_url": "https://git.example.invalid/acme/widgets/compare/1111111...9f2c1e0",
+    "commits": [{"id": "9f2c1e0b7a6d5c4b3a2918e7d6c5b4a3f2e1d0c9", "message": "fix: thing"}],
+    "repository": {"id": 3, "name": "widgets", "full_name": "acme/widgets"},
+    "pusher": {"id": 2, "login": "alice", "username": "alice"},
+    "sender": {"id": 2, "login": "alice"},
+}
+
+
+def gitea(payload, event: str | None = "status", *, event_type: str | None = None, raw=None):
+    headers = {}
+    if event is not None:
+        headers["x-gitea-event"] = event
+    if event_type is not None:
+        headers["x-gitea-event-type"] = event_type
+    body = raw if raw is not None else json.dumps(payload).encode()
+    return parse("gitea", body, headers)
+
+
+class TestGiteaParser:
+    def test_status_exposes_the_fields_a_kv_key_is_built_from(self):
+        result = gitea(GITEA_STATUS)
+        assert result.event_type == "status"
+        assert result.actionable
+        assert result.context == {
+            "repo": "acme/widgets",
+            "sha": "9f2c1e0b7a6d5c4b3a2918e7d6c5b4a3f2e1d0c9",
+            "state": "success",
+            "context": "ci/woodpecker/push/woodpecker",
+            "target_url": "https://ci.example.invalid/repos/3/pipeline/18/1",
+            "description": 'Pipeline "build" — passed',
+            "status_id": 4211,
+            "updated_at": "2026-12-26T10:02:13Z",
+            "sender": "ci-bot",
+        }
+        assert (
+            result.summary == "[acme/widgets] ci/woodpecker/push/woodpecker success on 9f2c1e0b7a6d"
+        )
+
+    def test_status_updated_at_falls_back_to_created_at(self):
+        payload = {**GITEA_STATUS, "updated_at": None}
+        assert gitea(payload).context["updated_at"] == "2026-12-26T10:00:00Z"
+
+    def test_push_exposes_branch_and_shas(self):
+        result = gitea(GITEA_PUSH, "push")
+        assert result.event_type == "push"
+        assert result.context == {
+            "repo": "acme/widgets",
+            "ref": "refs/heads/main",
+            "branch": "main",
+            "after": "9f2c1e0b7a6d5c4b3a2918e7d6c5b4a3f2e1d0c9",
+            "before": "1111111111111111111111111111111111111111",
+            "pusher": "alice",
+        }
+
+    def test_push_pusher_falls_back_to_username(self):
+        payload = {**GITEA_PUSH, "pusher": {"username": "bob"}}
+        assert gitea(payload, "push").context["pusher"] == "bob"
+
+    def test_tag_push_has_an_empty_branch(self):
+        # So a `head.<repo>.<branch>` key renders an empty token and is refused, rather than
+        # recording a tag under a branch's key.
+        payload = {**GITEA_PUSH, "ref": "refs/tags/v1.0.0"}
+        assert gitea(payload, "push").context["branch"] == ""
+
+    def test_event_type_header_wins_over_event_header(self):
+        result = gitea(
+            {"repository": {"full_name": "acme/widgets"}},
+            "pull_request",
+            event_type="pull_request_label",
+        )
+        assert result.event_type == "pull_request_label"
+        assert result.context == {"repo": "acme/widgets"}
+        assert result.summary == "Gitea pull_request_label on acme/widgets"
+
+    def test_event_name_never_comes_from_the_payload(self):
+        result = gitea({**GITEA_STATUS, "event": "push", "type": "push"}, None)
+        assert result.event_type == "webhook"
+        assert "sha" not in result.context
+
+    def test_every_text_field_is_marked_untrusted(self):
+        for payload, event in ((GITEA_STATUS, "status"), (GITEA_PUSH, "push")):
+            result = gitea(payload, event)
+            text_fields = {k for k, v in result.context.items() if isinstance(v, str)}
+            assert text_fields <= set(result.untrusted_fields)
+            assert "summary" in result.untrusted_fields
+
+    @pytest.mark.parametrize(
+        "raw",
+        [b"not json", b"[1, 2, 3]", b'"a string"', b"null", b"", b"[" * 5000],
+        ids=["malformed", "list", "string", "null", "empty", "deeply-nested"],
+    )
+    def test_non_object_bodies_are_unparseable_not_errors(self, raw):
+        result = gitea(None, raw=raw)
+        assert result.actionable is False
+        assert result.summary == "unparseable Gitea payload"
+
+    def test_missing_repository_does_not_raise(self):
+        payload = {k: v for k, v in GITEA_STATUS.items() if k != "repository"}
+        result = gitea(payload)
+        assert result.context["repo"] == ""
+        assert result.summary.startswith("[unknown] ")
+
+    def test_null_fields_do_not_raise(self):
+        nulls = {k: None for k in GITEA_STATUS}
+        result = gitea(nulls)
+        assert result.context["sha"] == ""
+        assert result.context["status_id"] is None
+        assert result.summary == "[unknown] status ? on "
+        assert gitea({k: None for k in GITEA_PUSH}, "push").context["branch"] == ""
+
+    def test_wrongly_typed_fields_are_dropped_not_coerced(self):
+        payload = {
+            **GITEA_STATUS,
+            "id": "4211",
+            "sha": 12345,
+            "state": ["success"],
+            "repository": "acme/widgets",
+            "sender": "ci-bot",
+        }
+        result = gitea(payload)
+        # A string id would compare lexically under a monotonic guard ("9" > "10").
+        assert result.context["status_id"] is None
+        assert result.context["sha"] == ""
+        assert result.context["state"] == ""
+        assert result.context["repo"] == ""
+        assert result.context["sender"] == ""
+
+    def test_a_boolean_id_is_not_a_status_id(self):
+        assert gitea({**GITEA_STATUS, "id": True}).context["status_id"] is None
+
+    def test_gitea_is_registered(self):
+        assert get_parser("gitea") is not None

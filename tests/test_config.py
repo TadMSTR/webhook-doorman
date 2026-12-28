@@ -223,6 +223,7 @@ class TestLoadConfig:
 _FIELD_OVERRIDES: dict[str, Any] = {
     "allow_from": ["127.0.0.1/32"],
     "project_id": 1,
+    "value_fields": ["state"],
 }
 
 

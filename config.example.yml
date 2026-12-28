@@ -171,6 +171,29 @@ sources:
   #     allow_from: ["127.0.0.1/32"]
   #   sinks: [team-chat]
 
+  # --- Gitea: commit statuses and pushes into a NATS key-value bucket ------------------------
+  # Gitea signs with X-Gitea-Signature: lowercase hex HMAC-SHA256 of the body, no prefix. A
+  # `status` event names no branch, so `push` is routed too, to a second key family. Each event
+  # type goes to its own sink through a route filter. See the two `nats_kv` sinks below.
+  #
+  # - name: gitea
+  #   path: /webhook/gitea
+  #   parser: gitea
+  #   verify:
+  #     strategy: hmac_sha256
+  #     header: X-Gitea-Signature
+  #     encoding: hex
+  #     secret_env: GITEA_WEBHOOK_SECRET
+  #   dedup:
+  #     id_header: X-Gitea-Delivery
+  #   filter:
+  #     event_types: [status, push]
+  #   sinks:
+  #     - name: ci-status-sha
+  #       filter: { event_types: [status] }
+  #     - name: ci-status-head
+  #       filter: { event_types: [push] }
+
 # ---------------------------------------------------------------------------------------------
 # Sinks — where events go. A sink never knows which source sent it anything.
 # ---------------------------------------------------------------------------------------------
@@ -292,3 +315,35 @@ sinks:
   #     <p>Opened by <strong>{{ author }}</strong> — <a href="{{ url }}">{{ repo }}#{{ number }}</a></p>
   #     <hr>
   #     <p>{{ body }}</p>
+
+  # NATS JetStream key-value, for the Gitea source above. Needs the `nats` extra (the image has
+  # it). Not HTTP: the sink holds one NATS connection of its own.
+  #
+  # The bucket must already exist; this sink never creates it, and a missing one retries and
+  # then dead-letters. The rendered key is validated (-/_=.a-zA-Z0-9, no empty token) and a bad
+  # one is refused rather than rewritten. The value is JSON built from `value_fields`, never a
+  # template. `monotonic_field` stops a retried old status overwriting a newer one. The NATS
+  # permissions the user needs are listed in the README.
+  #
+  # Keys: `sha.<repo>.<sha>.<context>` holds the state of one context on one commit, and
+  # `head.<repo>.<branch>` the commit a branch was last pushed to. A tag push has no branch,
+  # renders an empty token, and is refused.
+  #
+  # - name: ci-status-sha
+  #   type: nats_kv
+  #   servers_env: NATS_URL              # or `servers: nats://nats:4222`; never credentials in it
+  #   user_env: NATS_DOORMAN_USER
+  #   password_env: NATS_DOORMAN_PASSWORD
+  #   bucket: ci-status
+  #   key_template: "sha.{{ repo }}.{{ sha }}.{{ context }}"
+  #   value_fields: [state, target_url, status_id, updated_at]
+  #   monotonic_field: status_id
+  #
+  # - name: ci-status-head
+  #   type: nats_kv
+  #   servers_env: NATS_URL
+  #   user_env: NATS_DOORMAN_USER
+  #   password_env: NATS_DOORMAN_PASSWORD
+  #   bucket: ci-status
+  #   key_template: "head.{{ repo }}.{{ branch }}"
+  #   value_fields: [after, pusher]

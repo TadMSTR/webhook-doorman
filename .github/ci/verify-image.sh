@@ -86,6 +86,12 @@ if docker run --rm --entrypoint python "$IMAGE" -c 'import pip' >/dev/null 2>&1;
 fi
 echo "pip absent (filesystem and import)"
 
+# The `nats` extra shipped. Without it a `nats_kv` config fails `--check` in the image, which is
+# the right failure but the wrong place to find out.
+docker run --rm --entrypoint python "$IMAGE" -c 'import nats' >/dev/null 2>&1 \
+  || fail "'import nats' fails inside the image: the nats extra is missing"
+echo "nats extra present"
+
 # --- 2. Runtime user --------------------------------------------------------------------------
 echo "--- runtime uid ---"
 uid=$(docker run --rm --entrypoint id "$IMAGE" -u)

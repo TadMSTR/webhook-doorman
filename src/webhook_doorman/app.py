@@ -691,6 +691,11 @@ def create_app(
             for r in s.config.sinks
             if r.filter is not None
         ],
+        guarded_sinks=[
+            name
+            for name, s in resolved.sinks.items()
+            if getattr(s.config, "monotonic_field", None) is not None
+        ],
     )
 
     router = APIRouter()

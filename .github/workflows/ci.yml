@@ -43,7 +43,23 @@ jobs:
       # would leave nothing watching the ceilings in pyproject.toml, and a range that has
       # silently stopped working is how vikunja#627 went unnoticed for ten days.
       - name: Install
-        run: pip install -e ".[dev,otel]"
+        run: pip install -e ".[dev,otel,nats]"
+
+      # The nats_kv integration tests run against a real server, never a mock. Pinned by version
+      # and by the sha256 the release publishes in its SHA256SUMS. DOORMAN_REQUIRE_NATS below
+      # makes a missing binary a failure instead of a skip.
+      - name: Install nats-server
+        env:
+          NATS_SERVER_VERSION: v2.12.6
+          NATS_SERVER_SHA256: 77fe7dd69ff5144126026b78355900be0ab0bb4339dc61a7621dcc9b9e9d07a6
+        run: |
+          set -euo pipefail
+          archive="nats-server-${NATS_SERVER_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/nats-io/nats-server/releases/download/${NATS_SERVER_VERSION}/${archive}"
+          echo "${NATS_SERVER_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "NATS_SERVER_BIN=$RUNNER_TEMP/nats-server-${NATS_SERVER_VERSION}-linux-amd64/nats-server" >> "$GITHUB_ENV"
 
       - name: Lint
         run: ruff check .
@@ -52,6 +68,8 @@ jobs:
         run: ruff format --check .
 
       - name: Tests
+        env:
+          DOORMAN_REQUIRE_NATS: "1"
         run: pytest
 
   # The image's Python and the test matrix are two declarations of one fact, and nothing kept
@@ -233,7 +251,7 @@ jobs:
       - name: Audit runtime dependencies
         run: |
           mkdir -p audit-runtime
-          uv export --frozen --no-dev --extra otel --no-emit-project \
+          uv export --frozen --no-dev --extra otel --extra nats --no-emit-project \
             --format pylock.toml -o audit-runtime/pylock.toml
           pip-audit --strict --locked audit-runtime
 
@@ -242,7 +260,7 @@ jobs:
       - name: Audit dev dependencies
         run: |
           mkdir -p audit-dev
-          uv export --frozen --extra dev --extra otel --no-emit-project \
+          uv export --frozen --extra dev --extra otel --extra nats --no-emit-project \
             --format pylock.toml -o audit-dev/pylock.toml
           pip-audit --strict --locked audit-dev
 
@@ -267,7 +285,7 @@ jobs:
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
 
       - name: Install the locked dev environment
-        run: uv sync --frozen --extra dev --extra otel --python 3.13
+        run: uv sync --frozen --extra dev --extra otel --extra nats --python 3.13
 
       - name: Run mutmut
         run: |

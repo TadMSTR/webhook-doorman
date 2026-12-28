@@ -45,14 +45,16 @@ COPY src ./src
 #
 # `[otel]` is included in the image so enabling tracing is one environment variable rather than
 # a derived image. An adopter who never sets OTEL_EXPORTER_OTLP_ENDPOINT pays image size and
-# nothing else — tracing.py imports none of it unless that variable is set.
+# nothing else — tracing.py imports none of it unless that variable is set. `[nats]` is there for
+# the same reason: nats-py is pure Python with no dependencies, and nothing imports it unless a
+# `nats_kv` sink delivers.
 #
 # The venv is created `--without-pip` and filled by the BUILDER's pip through `--python`. A pip
 # inside /opt/venv would ship: it is an installer the service never runs, and it vendors its own
 # certifi, urllib3, msgpack and setuptools, which scanners report and `pip-audit --path` does not
 # see. On the 0.6.0 image, 5 of Trivy's 6 fixable HIGH/CRITICAL findings were pip's vendored
 # copies (vikunja#1033).
-RUN uv export --frozen --no-dev --extra otel --no-emit-project \
+RUN uv export --frozen --no-dev --extra otel --extra nats --no-emit-project \
         --format requirements.txt -o /tmp/requirements.txt \
  && python -m venv --without-pip /opt/venv \
  && python -m pip --python /opt/venv/bin/python install --require-hashes --no-deps \
