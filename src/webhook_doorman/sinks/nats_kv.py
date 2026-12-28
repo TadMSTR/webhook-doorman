@@ -7,12 +7,14 @@ its first delivery, reuses it, and closes it from `Engine.stop` through `aclose(
 Three decisions carry the weight here.
 
 * **The rendered key is validated, never repaired.** `key_template` interpolates fields a
-  producer chose: a repository name, a status context, a branch. Those are the one place an
-  attacker could aim a write at someone else's key, by putting `.`, `*` or `>` where a token
-  boundary is expected. A key that is not a plain, well-formed KV key is a permanent failure, so
-  it lands in the DLQ with the reason. Mapping bad characters to `_` would write the event under
-  a different key than the one its fields name, silently, and possibly onto a key that already
-  belongs to something else.
+  producer chose: a repository name, a status context, a branch. A key that is not a plain,
+  well-formed KV key (a wildcard, an empty token, a character outside the set) is a permanent
+  failure, so it lands in the DLQ with the reason. Mapping bad characters to `_` would write the
+  event under a different key than the one its fields name, silently, and possibly onto a key
+  that already belongs to something else. **Validation does not make keys unique.** `.` is both
+  the token separator and legal inside a field, so two different sets of fields can render one
+  key (`acme/my` + `lib.main` and `acme/my.lib` + `main`). A key is only as trustworthy as every
+  producer that can write the fields it is made of.
 * **The value is built, not templated.** `json.dumps` of the named fields. A quote or a newline
   in a status description cannot corrupt the record.
 * **The bucket is never created**, and nothing here holds the rights to create one.
@@ -27,13 +29,15 @@ retryably. The engine's backoff then does the job a reconnect loop would.
 A **permissions violation** is not an exception in nats-py. The server answers the publish with
 `-ERR`, the client hands that to the error callback, and the request itself just times out. The
 callback records it, so a timeout that followed one is reported as the permanent failure it is,
-not retried five times as a slow server.
+not retried five times as a slow server. The engine delivers concurrently over the one
+connection, so a violation that names another key's subject is not this delivery's: only one
+naming this key, or no `$KV.` subject at all (a connection-wide denial), makes a timeout
+permanent.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import math
 import re
@@ -62,6 +66,10 @@ _KEY_ECHO_CHARS = 80
 #: How much of the server's own error text reaches a stored reason or a log line. It quotes the
 #: subject, so it carries a producer-chosen key; bounded like an HTTP sink's response excerpt.
 _SERVER_TEXT_CHARS = 200
+
+#: How much of a violation's text is kept to match against a delivery's subject: room for the
+#: longest key (`MAX_KEY_BYTES`) and its `$KV.<bucket>.` prefix. Never logged or stored whole.
+_VIOLATION_MATCH_CHARS = 2 * MAX_KEY_BYTES
 
 
 def check_key(rendered: str) -> str | None:
@@ -147,7 +155,7 @@ class NatsKvSink_:
             exc.latency_ms = _elapsed(started)
             raise
         except Exception as exc:
-            raise self._translate(exc, started) from exc
+            raise self._translate(exc, started, key) from exc
         return DeliveryOutcome(response_code=None, latency_ms=_elapsed(started), note=note)
 
     async def _guarded_put(
@@ -215,7 +223,8 @@ class NatsKvSink_:
             raise PermanentSinkError(f"{self.name}: NATS credentials are unset")
 
         self._violation = None
-        connect = nats.connect(
+        nc = nats.NATS()
+        connect = nc.connect(
             servers=servers,
             user=user,
             password=password,
@@ -230,12 +239,20 @@ class NatsKvSink_:
         )
         # Two tries per server, each bounded by `connect_timeout`, plus slack. A belt over nats-py's
         # own bound, which the module docstring explains is easy to lose.
-        return await asyncio.wait_for(connect, timeout=self.timeout * 2 * len(servers) + 1)
+        try:
+            await asyncio.wait_for(connect, timeout=self.timeout * 2 * len(servers) + 1)
+        except Exception:
+            # With reconnect off, nats-py re-raises a failed connect without closing its socket,
+            # and the outer timeout's cancel leaves it the same way.
+            await self._close_client(nc)
+            raise
+        return nc
 
     async def _on_error(self, exc: Exception) -> None:
-        text = str(exc)[:_SERVER_TEXT_CHARS]
+        full = str(exc)
+        text = full[:_SERVER_TEXT_CHARS]
         if "permissions violation" in text.lower():
-            self._violation = (time.monotonic(), text)
+            self._violation = (time.monotonic(), full[:_VIOLATION_MATCH_CHARS])
         # The class name and the server's text. Neither carries a credential: nats-py's errors
         # never include the password, and a server URL with userinfo is refused at load.
         log.warning("nats_kv_error", sink=self.name, error_type=type(exc).__name__, detail=text)
@@ -243,7 +260,13 @@ class NatsKvSink_:
     async def _on_quiet(self) -> None:
         """Replace nats-py's default callbacks, which log through the stdlib at ERROR."""
 
-    def _translate(self, exc: Exception, started: float) -> SinkError:
+    def _violation_is_ours(self, text: str, key: str | None) -> bool:
+        """Whether a recorded violation belongs to the delivery writing `key`."""
+        if '"$KV.' not in text:
+            return True  # not a put: a connection-wide denial (an inbox, the JetStream API)
+        return key is not None and f'"$KV.{self.spec.bucket}.{key}"' in text
+
+    def _translate(self, exc: Exception, started: float, key: str | None = None) -> SinkError:
         """Map a nats-py failure onto the retry vocabulary."""
         import nats.errors as nerr
         import nats.js.errors as jerr
@@ -252,9 +275,14 @@ class NatsKvSink_:
         name = type(exc).__name__
         if isinstance(exc, nerr.TimeoutError | asyncio.TimeoutError):
             violation = self._violation
-            if violation is not None and violation[0] >= started:
+            if (
+                violation is not None
+                and violation[0] >= started
+                and self._violation_is_ours(violation[1], key)
+            ):
                 return PermanentSinkError(
-                    f"{self.name}: refused by the server: {violation[1]}", latency_ms=latency
+                    f"{self.name}: refused by the server: {violation[1][:_SERVER_TEXT_CHARS]}",
+                    latency_ms=latency,
                 )
             return SinkError(f"{self.name}: timeout after {latency}ms", latency_ms=latency)
         if isinstance(exc, jerr.BucketNotFoundError):
@@ -267,7 +295,10 @@ class NatsKvSink_:
             exc, jerr.InvalidKeyError | jerr.InvalidBucketNameError | jerr.BadBucketError
         ):
             return PermanentSinkError(f"{self.name}: {name}", latency_ms=latency)
-        if isinstance(exc, jerr.ServiceUnavailableError | jerr.NoStreamResponseError):
+        if isinstance(
+            exc, jerr.ServiceUnavailableError | jerr.ServerError | jerr.NoStreamResponseError
+        ):
+            # 503, and 500 (the stream is offline or has no leader): the server may recover.
             return SinkError(f"{self.name}: JetStream unavailable ({name})", latency_ms=latency)
         if isinstance(exc, jerr.APIError):
             # The server refused the request itself (a sealed stream, a value over max_msg_size).
@@ -296,9 +327,21 @@ class NatsKvSink_:
 
     async def _close_quietly(self) -> None:
         nc, self._nc, self._kv = self._nc, None, None
-        if nc is not None and not nc.is_closed:
-            with contextlib.suppress(Exception):
-                await nc.close()
+        if nc is not None:
+            await self._close_client(nc)
+
+    async def _close_client(self, nc: Any) -> None:
+        """Close `nc`, bounded by the delivery timeout. A failure is logged, never raised.
+
+        nats-py's close drains pending data and waits for the socket with no deadline of its own,
+        so a stalled server would otherwise hold up the rest of `Engine.stop`.
+        """
+        if nc.is_closed:
+            return
+        try:
+            await asyncio.wait_for(nc.close(), timeout=self.timeout)
+        except Exception as exc:
+            log.warning("nats_kv_close_failed", sink=self.name, error_type=type(exc).__name__)
 
 
 def _stored_mark(raw: bytes | None, guard: str) -> float | int | None:

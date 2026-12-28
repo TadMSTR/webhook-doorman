@@ -7,7 +7,7 @@ and the router serves traffic exactly as before — telemetry is not worth takin
 router down for, and the failure mode of "refuses to start in production because an optional
 extra is absent" is worse than the one it prevents.
 
-The default install therefore stays at nine dependencies. The published image includes the
+The default install therefore stays at ten dependencies. The published image includes the
 extra, so enabling tracing there is one environment variable and no rebuild.
 
 **Nothing from a payload goes on a span.** Not body content, not headers, not rendered template

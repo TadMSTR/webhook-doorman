@@ -86,7 +86,7 @@ extra fails `--check` and startup.
 
 | Field | Required | Meaning |
 |---|---|---|
-| `servers` / `servers_env` | exactly one | comma-separated `nats://`, `tls://`, `ws://` or `wss://` URLs. A URL with credentials in it is refused: use the two fields below |
+| `servers` / `servers_env` | exactly one | comma-separated `nats://` or `tls://` URLs. A URL with credentials in it (any `@`) is refused: use the two fields below. `servers` is checked at load; a `servers_env` value is checked at the first delivery, so a bad one dead-letters and `--check` does not see it. `ws://` and `wss://` are not accepted: nats-py's websocket transport needs aiohttp, which the `nats` extra does not install |
 | `user_env`, `password_env` | yes | the NATS user. No anonymous mode: an unset variable disables the sink, and `/health` says which |
 | `bucket` | yes | letters, digits, `_` and `-`. **Never created**: a missing bucket retries, then dead-letters |
 | `key_template` | yes | Jinja, rendered against the event like any other template, then validated |
@@ -96,19 +96,24 @@ extra fails `--check` and startup.
 **The key rule.** The rendered key must be a plain NATS KV key: only `-/_=.a-zA-Z0-9`, at most
 1024 bytes, no empty token (a leading, trailing or doubled `.`), and not starting with `_kv`. A key
 that breaks the rule is a permanent failure, so it goes to the DLQ with the reason. It is never
-rewritten into a different key. The fields a template interpolates are producer-supplied, and
-the template is the one place an attacker could aim a write at someone else's key with a `.`,
-`*` or `>`.
+rewritten into a different key. The fields a template interpolates are producer-supplied, so
+the rule stops a wildcard (`*`, `>`) or an empty token. **It does not make keys unique**: see
+the `.` bullet below.
 
 What that means in practice:
 
 - **`/` is kept.** It is legal in a key and is not a token separator, so
   `sha.acme/widgets.<sha>.ci/woodpecker/push/woodpecker` is one key with four tokens.
-- **`.` in a field adds a token.** A repository named `acme/my.lib` renders
-  `sha.acme/my.lib.<sha>...`. That key is valid, but a reader that splits on `.` has to know it.
+- **`.` in a field adds a token, so two events can render the same key.** `.` is legal in
+  Gitea repository names, branch names and status contexts. Repo `acme/my.lib` on branch `main`
+  and repo `acme/my` on branch `lib.main` both render `head.acme/my.lib.main`, and the second
+  overwrites the first. A key is therefore only as trustworthy as every holder of the webhook
+  secret and every user who can create a repository or push a branch the webhook covers. A
+  reader that splits on `.` cannot recover the fields.
 - **A space, or anything else outside the set, is refused.** GitHub-style contexts such as
   `CI / build (push)` dead-letter. If you want them stored, transform the field in the template
-  yourself (`{{ context | replace(' ', '_') }}`). Then the change is your decision, written in
+  yourself (`{{ context | replace(' ', '_') | replace('(', '') | replace(')', '') }}` turns
+  `CI / build (push)` into `CI_/_build_push`). Then the change is your decision, written in
   your config, not a substitution the sink makes without telling anyone.
 - **An empty field makes an empty token**, which is refused. A tag push has an empty `branch`,
   so `head.{{ repo }}.{{ branch }}` refuses it rather than recording a tag under a branch key.
@@ -147,8 +152,8 @@ The permissions the sink's NATS user needs are listed, traced, in the
 | `gitea` | `push` | `repo`, `ref`, `branch` (empty for a tag), `after`, `before`, `pusher` |
 
 The `gitea` parser takes the event name from `X-Gitea-Event-Type`, then `X-Gitea-Event`, never
-from the body. Any other Gitea event gets `repo` and a summary. Every field it exposes is marked
-untrusted. A field of the wrong type is dropped, not coerced: a string `id` is not a
+from the body. Any other Gitea event gets `repo` and a summary. Every text field it exposes is
+marked untrusted (`status_id` is an integer or absent, and fencing applies to text). A field of the wrong type is dropped, not coerced: a string `id` is not a
 `status_id`.
 
 ### Per-sink filters

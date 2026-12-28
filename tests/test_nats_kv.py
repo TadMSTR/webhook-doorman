@@ -160,6 +160,15 @@ class TestConfig:
             ({"servers_env": "NATS_URL"}, "exactly one of 'servers' or 'servers_env'"),
             ({"servers": "nats://u:p@127.0.0.1:4222"}, "must not carry credentials"),
             ({"servers": "nats://u@127.0.0.1:4222"}, "must not carry credentials"),
+            # A `/`, `?` or `#` in the password ends urlsplit's authority before the `@`.
+            ({"servers": "nats://u:pa/ss@127.0.0.1:4222"}, "must not carry credentials"),
+            ({"servers": "nats://u:p?x@127.0.0.1:4222"}, "must not carry credentials"),
+            ({"servers": "nats://u:p#x@127.0.0.1:4222"}, "must not carry credentials"),
+            ({"servers": "nats://127.0.0.1:bad"}, "malformed"),
+            ({"servers": "nats://127.0.0.1:70000"}, "malformed"),
+            # nats-py's websocket transport needs aiohttp, which the extra does not install.
+            ({"servers": "ws://127.0.0.1:4222"}, "URL with a host"),
+            ({"servers": "wss://127.0.0.1:4222"}, "URL with a host"),
             ({"servers": "http://127.0.0.1:4222"}, "URL with a host"),
             ({"servers": "nats://"}, "URL with a host"),
             ({"servers": " , "}, "no NATS server URL"),
@@ -184,6 +193,21 @@ class TestConfig:
         with pytest.raises(ConfigError) as info:
             load_config(write_config(config_with(spec)))
         assert "hunter2-secret" not in str(info.value)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "nats://doorman:hunter2/secret@127.0.0.1:4222",
+            "nats://doorman:hunter2#secret@127.0.0.1:4222",
+            # urlsplit's own NFKC check raises a ValueError that quotes the netloc.
+            "nats://hunter2\uff03secret.example:4222",
+            "nats://hunter2-secret.example:99999",
+        ],
+    )
+    def test_no_url_error_echoes_the_url(self, url, write_config):
+        with pytest.raises(ConfigError) as info:
+            load_config(write_config(config_with(sink_spec(servers=url))))
+        assert "hunter2" not in str(info.value)
 
     def test_a_missing_extra_is_a_load_error(self, monkeypatch, write_config):
         import importlib.util
@@ -326,6 +350,27 @@ class TestRefusedBeforeConnecting:
         assert isinstance(sink, NatsKvSink_)
         assert sink.timeout == 3.5
 
+    async def test_the_engine_builds_the_sink_with_the_configured_timeout(self, tmp_path):
+        raw = config_with(sink_spec())
+        raw["delivery"] = {"timeout_seconds": 3.5}
+        env = {"GITEA_WEBHOOK_SECRET": "s" * 32, **SECRETS}
+        engine = Engine(
+            resolve(Config.model_validate(raw), env), store=SqliteStore(tmp_path / "t.db")
+        )
+        await engine.start()
+        try:
+            assert engine._sinks["kv"].timeout == 3.5
+        finally:
+            await engine.stop()
+
+    async def test_a_long_refused_key_is_quoted_only_in_part(self):
+        sink = unit_sink()
+        context = {**STATUS_CONTEXT.context, "context": "x" * 300 + " y"}
+        with pytest.raises(PermanentSinkError) as info:
+            await sink.deliver(context, None)
+        assert "x" * 81 not in str(info.value)
+        assert len(str(info.value)) < 200
+
 
 class TestErrorTranslation:
     """The mapping from nats-py's exceptions onto retryable and permanent.
@@ -338,6 +383,7 @@ class TestErrorTranslation:
         ("exc", "permanent", "text"),
         [
             (lambda: nats.js.errors.ServiceUnavailableError(), False, "JetStream unavailable"),
+            (lambda: nats.js.errors.ServerError(), False, "JetStream unavailable"),
             (lambda: nats.js.errors.NoStreamResponseError(), False, "JetStream unavailable"),
             (lambda: nats.js.errors.BadRequestError(description="sealed"), True, "sealed"),
             (lambda: nats.js.errors.InvalidKeyError(), True, "InvalidKeyError"),
@@ -370,14 +416,29 @@ class TestErrorTranslation:
     def test_server_text_is_bounded_in_the_reason_and_the_log(self, capsys):
         sink = unit_sink()
         started = time.monotonic()
-        long = 'nats: permissions violation for publish to "$KV.b.' + "k" * 5000 + '"'
+        key = "k" * 1000
+        long = f'nats: permissions violation for publish to "$KV.ci-status.{key}"'
         asyncio.run(sink._on_error(nats.errors.Error(long)))
-        result = sink._translate(nats.errors.TimeoutError(), started - 1)
+        result = sink._translate(nats.errors.TimeoutError(), started - 1, key)
         assert isinstance(result, PermanentSinkError)
         assert len(str(result)) < 300
         assert "k" * 300 not in capsys.readouterr().out
         api = sink._translate(nats.js.errors.BadRequestError(description="d" * 5000), started)
         assert len(str(api)) < 300
+
+    def test_a_violation_on_another_key_does_not_make_this_timeout_permanent(self):
+        """Deliveries share the connection, so the violation may be a concurrent one's."""
+        sink = unit_sink()
+        started = time.monotonic()
+        text = 'nats: permissions violation for publish to "$KV.ci-status.other"'
+        sink._violation = (started + 0.01, text)
+        mine = sink._translate(nats.errors.TimeoutError(), started, "sha.mine")
+        assert not isinstance(mine, PermanentSinkError)
+        # A key that is a prefix of the refused one is not the refused one.
+        prefix = sink._translate(nats.errors.TimeoutError(), started, "oth")
+        assert not isinstance(prefix, PermanentSinkError)
+        theirs = sink._translate(nats.errors.TimeoutError(), started, "other")
+        assert isinstance(theirs, PermanentSinkError)
 
     def test_an_old_violation_does_not_make_a_timeout_permanent(self):
         sink = unit_sink()
@@ -408,6 +469,42 @@ class TestEngineClosesConnectedSinks:
         await engine.stop()
         assert closed == ["ok"]
         assert engine._sinks == {}
+
+    async def test_a_stalled_close_is_bounded_and_logged(self, capsys):
+        sink = unit_sink()
+
+        class Stalls:
+            is_closed = False
+
+            async def close(self):
+                await asyncio.sleep(3600)
+
+        sink._nc = Stalls()
+        started = time.monotonic()
+        await sink.aclose()
+        assert time.monotonic() - started < 3
+        assert sink._nc is None
+        assert "nats_kv_close_failed" in capsys.readouterr().out
+
+    async def test_a_failed_connect_closes_its_client(self, monkeypatch):
+        import nats as nats_mod
+
+        closed = []
+
+        class Fails:
+            is_closed = False
+
+            async def connect(self, **kwargs):
+                raise nats_mod.errors.NoServersError()
+
+            async def close(self):
+                closed.append(True)
+
+        monkeypatch.setattr(nats_mod, "NATS", Fails)
+        sink = unit_sink()
+        with pytest.raises(SinkError, match="connection failed"):
+            await sink.deliver(STATUS_CONTEXT.context, None)
+        assert closed == [True]
 
     async def test_aclose_before_any_delivery_is_a_no_op(self):
         sink = unit_sink()
@@ -800,7 +897,11 @@ class TestEndToEnd:
         self, server, admin, tmp_path
     ):
         spec = sink_spec(servers=server.url, bucket=DIRECT_BUCKET)
-        config = Config.model_validate(config_with(spec))
+        raw = config_with(spec)
+        # The engine's own loop must not claim the delivery before `run_once()` does (the same
+        # reason test_engine.py sets 3600 s).
+        raw["delivery"] = {"poll_interval_seconds": 3600}
+        config = Config.model_validate(raw)
         env = {
             "GITEA_WEBHOOK_SECRET": "s" * 32,
             "NATS_DOORMAN_USER": "doorman-direct",

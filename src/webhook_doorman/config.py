@@ -524,7 +524,9 @@ class AppriseSink(_SinkBase, _EndpointMixin):
 #: A JetStream bucket name, as the server accepts it. Anchored by `fullmatch` at every use.
 NATS_BUCKET_RE = re.compile(r"[A-Za-z0-9_-]+")
 
-_NATS_SCHEMES = frozenset({"nats", "tls", "ws", "wss"})
+#: `ws://` and `wss://` are left out: nats-py's websocket transport needs aiohttp, which the
+#: `nats` extra does not install, so such a URL would load and then fail every delivery.
+_NATS_SCHEMES = frozenset({"nats", "tls"})
 
 
 def nats_server_urls(value: str) -> list[str]:
@@ -533,21 +535,31 @@ def nats_server_urls(value: str) -> list[str]:
     **A URL carrying credentials is refused.** nats-py reads `nats://user:pass@host` as the
     connection's credentials, which would make the URL itself a secret: it could not be written
     inline, and an error message quoting it would quote the password. The credentials have their
-    own `*_env` fields, so there is no reason to accept them here. The message never repeats the
-    URL, because when this runs on a `servers_env` value the URL came from the environment.
+    own `*_env` fields, so there is no reason to accept them here. Any `@` in the URL is
+    refused, before the URL is parsed: a password holding `/`, `?` or `#` ends `urlsplit`'s
+    authority early and leaves the `@` in the path, query or fragment.
+
+    **No message repeats the URL**, because when this runs on a `servers_env` value the URL came
+    from the environment. That includes `urlsplit`'s own errors, which quote the netloc, so a
+    parse failure (a bad host, a port that is not a number or is out of range) is re-raised with
+    a fixed message. The port is read here so it fails at load, not at the first delivery.
     """
     urls = [part.strip() for part in value.split(",") if part.strip()]
     if not urls:
         raise ValueError("no NATS server URL given")
     for url in urls:
-        parts = urlsplit(url)
+        if "@" in url:
+            raise ValueError(
+                "a server URL must not carry credentials; use user_env and password_env"
+            )
+        try:
+            parts = urlsplit(url)
+            parts.port  # noqa: B018 - raises ValueError on a bad or out-of-range port
+        except ValueError:
+            raise ValueError("a server URL is malformed (its host or port)") from None
         if parts.scheme not in _NATS_SCHEMES or not parts.hostname:
             raise ValueError(
                 f"each server must be a {'/'.join(sorted(_NATS_SCHEMES))}:// URL with a host"
-            )
-        if "@" in parts.netloc:
-            raise ValueError(
-                "a server URL must not carry credentials; use user_env and password_env"
             )
     return urls
 
@@ -569,8 +581,8 @@ class NatsKvSink(_SinkBase):
     greater than the stored one is skipped as stale, so a retried old event cannot overwrite a
     newer one. The compare and the write are one compare-and-set on the key's revision.
 
-    `servers` / `servers_env`: exactly one, a comma-separated list of `nats://` (or `tls://`,
-    `ws://`, `wss://`) URLs. A URL is not a secret, but it is topology, hence the `_env` form.
+    `servers` / `servers_env`: exactly one, a comma-separated list of `nats://` or `tls://`
+    URLs. A URL is not a secret, but it is topology, hence the `_env` form.
     """
 
     type: Literal["nats_kv"]

@@ -145,6 +145,14 @@ then dead-letters. Rendered keys are validated and a bad one is refused, never r
 [the key rule](docs/configuration.md#nats-key-value-nats_kv). The payloads in the test suite
 follow Gitea 1.27's documented shapes. None of them was captured from a live server.
 
+**What the bucket holds is producer-supplied.** Every key and value comes from fields the sender
+chose, so a key is only as trustworthy as every holder of the webhook secret and every user who
+can create a repository or push a branch the webhook covers. A `.` inside a field adds a token,
+so two different repo/branch pairs can render the same key. A reader must treat each value as
+untrusted, and `target_url` in particular as an untrusted link: allow `https://` (or a scheme
+list of your own) before rendering it. `nats://` is plaintext and carries the NATS password, so
+use it only to a server on the same host or container network, and `tls://` to anything else.
+
 **The NATS permissions the sink needs**, for a bucket named `<bucket>`. They were traced with
 `nats-server -DV` against nats-py 2.17, and `tests/test_nats_kv.py` runs as a user holding exactly
 these:

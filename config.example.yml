@@ -332,6 +332,8 @@ sinks:
   # - name: ci-status-sha
   #   type: nats_kv
   #   servers_env: NATS_URL              # or `servers: nats://nats:4222`; never credentials in it
+  #                                      # nats:// is plaintext: same host or container network
+  #                                      # only, tls:// to a server anywhere else
   #   user_env: NATS_DOORMAN_USER
   #   password_env: NATS_DOORMAN_PASSWORD
   #   bucket: ci-status
