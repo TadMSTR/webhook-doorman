@@ -18,7 +18,7 @@
 # This digest is an OCI image index covering linux/amd64 and linux/arm64 (verified), so the
 # multi-arch publish still resolves per-platform. Do not replace it with a single-platform
 # digest — that would break the arm64 leg.
-FROM python:3.14-slim@sha256:af8a5aa14780025dbfbcfbc81bd8a91ebd87711dd5b0f48ed71090949dd7cb1d AS builder
+FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS builder
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
@@ -63,7 +63,7 @@ RUN uv export --frozen --no-dev --extra otel --extra nats --no-emit-project \
 
 # --- runtime ----------------------------------------------------------------------------------
 # Same digest as the builder stage above, and it must stay that way — see the reasoning there.
-FROM python:3.14-slim@sha256:af8a5aa14780025dbfbcfbc81bd8a91ebd87711dd5b0f48ed71090949dd7cb1d AS runtime
+FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \

@@ -51,6 +51,11 @@ unchanged, and the database schema is unchanged.
 - **opentelemetry 1.45.1 → 1.45.2** in `uv.lock` (the API, SDK and the 0.66b2 instrumentation
   that moves with them), for CVE-2026-126360 in `opentelemetry-api`. It is the `[otel]` extra, so
   the image ships it. A patch bump only. The 1.46 line stays with Dependabot.
+- **Base image refreshed:** `python:3.14-slim` is re-pinned to the current digest, which carries
+  Debian 13's updates for openssl, zlib, zstd and shadow (`login`/`passwd`). The old digest
+  failed the image's Trivy gate with nine HIGH findings, all fixed upstream.
+- **filelock 4.2.4 → 4.3.0** (dev only, through `pip-audit[filecache]`), for the advisories the
+  dev-dependency audit reports against 4.2.4. Not in the image.
 
 ### Fixed
 - `tests/test_tracing.py` reset the logs provider through `opentelemetry._logs._internal`, which
