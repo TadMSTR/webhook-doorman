@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.8.0] — unreleased
+## [0.8.0] — 2026-12-29
 
 A Gitea parser and a NATS key-value sink, so Gitea's commit statuses and branch pushes can be
 kept in a JetStream KV bucket that a dashboard reads without a Gitea token. Configs load
@@ -33,7 +33,8 @@ unchanged, and the database schema is unchanged.
   `@`) is refused: at load for `servers`, at the first delivery for `servers_env`, which
   `--check` cannot see. Only `nats://` and `tls://` are accepted; `nats://` is for a server on
   doorman's container network only. A permissions violation is permanent, and on the shared
-  connection it is charged only to the delivery whose key it names. The README lists the NATS
+  connection it is charged to the delivery whose key it names; one that names no key is
+  connection-wide, and keys that differ only in case share one (docs/configuration.md). The README lists the NATS
   permissions the sink needs, traced against a real server. Validation does not make keys
   unique: a `.` inside a field can make two events render one key (docs/configuration.md).
 - **`nats` extra** (`pip install 'webhook-doorman[nats]'`, nats-py 2.17+). A config with a
