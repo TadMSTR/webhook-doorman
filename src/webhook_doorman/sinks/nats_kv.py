@@ -70,9 +70,12 @@ _KEY_ECHO_CHARS = 80
 #: subject, so it carries a producer-chosen key; bounded like an HTTP sink's response excerpt.
 _SERVER_TEXT_CHARS = 200
 
-#: How much of a violation's text is kept to match against a delivery's subject: room for the
-#: longest key (`MAX_KEY_BYTES`) and its `$KV.<bucket>.` prefix. Never logged or stored whole.
-_VIOLATION_MATCH_CHARS = 2 * MAX_KEY_BYTES
+#: How much of a violation's text is kept to match against a delivery's subject, beyond the
+#: longest key (`MAX_KEY_BYTES`) and the bucket name, which a direct get's subject carries twice
+#: (`$JS.API.DIRECT.GET.KV_<bucket>.$KV.<bucket>.<key>`): the client's message prefix, the fixed
+#: subject parts and the quotes. A text cut short loses its closing quote and matches no key.
+#: Never logged or stored whole.
+_VIOLATION_MATCH_SLACK = 256
 
 
 def check_key(rendered: str) -> str | None:
@@ -120,6 +123,7 @@ class NatsKvSink_:
         # The last permissions violation the server reported on this sink's connection, and
         # when. Read by `_translate` to tell a refused publish from a slow one.
         self._violation: tuple[float, str] | None = None
+        self._violation_chars = _VIOLATION_MATCH_SLACK + MAX_KEY_BYTES + 2 * len(spec.bucket)
 
     # -- delivery ----------------------------------------------------------------------
 
@@ -255,7 +259,7 @@ class NatsKvSink_:
         full = str(exc)
         text = full[:_SERVER_TEXT_CHARS]
         if "permissions violation" in text.lower():
-            self._violation = (time.monotonic(), full[:_VIOLATION_MATCH_CHARS])
+            self._violation = (time.monotonic(), full[: self._violation_chars])
         # The class name and the server's text. Neither carries a credential: nats-py's errors
         # never include the password, and a server URL with userinfo is refused before connecting.
         log.warning("nats_kv_error", sink=self.name, error_type=type(exc).__name__, detail=text)

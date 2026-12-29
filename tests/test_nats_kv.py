@@ -474,6 +474,18 @@ class TestErrorTranslation:
         other = sink._translate(nats.errors.TimeoutError(), started, "head.Acme/Widgets.Dev")
         assert not isinstance(other, PermanentSinkError)
 
+    def test_the_longest_direct_get_violation_still_matches_its_key(self):
+        """The kept text covers a maximal key behind a long bucket name, written twice."""
+        bucket = "b" * 600
+        sink = unit_sink(bucket=bucket)
+        started = time.monotonic()
+        key = "k" * 1024
+        text = VIOLATION_DIRECT_GET.format(key=key).replace("ci-status", bucket)
+        assert len(text) > 2 * 1024  # longer than a window sized for the key alone
+        asyncio.run(sink._on_error(nats.errors.Error(text)))
+        result = sink._translate(nats.errors.TimeoutError(), started - 1, key)
+        assert isinstance(result, PermanentSinkError)
+
     def test_a_violation_naming_no_key_is_connection_wide(self):
         sink = unit_sink()
         started = time.monotonic()
