@@ -51,7 +51,20 @@ USERS = {
     "doorman-direct": "direct-pw-0123456789",
     "doorman-plain": "plain-pw-0123456789",
     "lookup-only": "lookup-pw-0123456789",
+    "deny-one": "deny-one-pw-0123456789",
 }
+
+#: The key `deny-one` may not write or read, in `DIRECT_BUCKET`. Every other key it may.
+DENIED_KEY = "t.denied"
+
+#: What nats-py 2.17 hands `error_cb` against nats-server 2.12.6, captured from the server below
+#: (`test_a_denied_key_does_not_make_a_permitted_key_permanent` checks it still does). The
+#: client lowercases the `-ERR` text, and a direct get's subject ends in the key's subject.
+VIOLATION_PUT = 'nats: permissions violation for publish to "$kv.ci-status.{key}"'
+VIOLATION_DIRECT_GET = (
+    "nats: permissions violation for publish to "
+    '"$js.api.direct.get.kv_ci-status.$kv.ci-status.{key}"'
+)
 
 
 def doorman_permissions(bucket: str, *, direct: bool) -> dict:
@@ -417,7 +430,7 @@ class TestErrorTranslation:
         sink = unit_sink()
         started = time.monotonic()
         key = "k" * 1000
-        long = f'nats: permissions violation for publish to "$KV.ci-status.{key}"'
+        long = VIOLATION_PUT.format(key=key)
         asyncio.run(sink._on_error(nats.errors.Error(long)))
         result = sink._translate(nats.errors.TimeoutError(), started - 1, key)
         assert isinstance(result, PermanentSinkError)
@@ -426,19 +439,48 @@ class TestErrorTranslation:
         api = sink._translate(nats.js.errors.BadRequestError(description="d" * 5000), started)
         assert len(str(api)) < 300
 
-    def test_a_violation_on_another_key_does_not_make_this_timeout_permanent(self):
+    @pytest.mark.parametrize("form", [VIOLATION_PUT, VIOLATION_DIRECT_GET])
+    def test_a_violation_on_another_key_does_not_make_this_timeout_permanent(self, form):
         """Deliveries share the connection, so the violation may be a concurrent one's."""
         sink = unit_sink()
         started = time.monotonic()
-        text = 'nats: permissions violation for publish to "$KV.ci-status.other"'
-        sink._violation = (started + 0.01, text)
+        sink._violation = (started + 0.01, form.format(key="sha.other"))
         mine = sink._translate(nats.errors.TimeoutError(), started, "sha.mine")
         assert not isinstance(mine, PermanentSinkError)
-        # A key that is a prefix of the refused one is not the refused one.
-        prefix = sink._translate(nats.errors.TimeoutError(), started, "oth")
+        # A key that is a prefix, or a suffix, of the refused one is not the refused one.
+        prefix = sink._translate(nats.errors.TimeoutError(), started, "sha.oth")
         assert not isinstance(prefix, PermanentSinkError)
-        theirs = sink._translate(nats.errors.TimeoutError(), started, "other")
+        suffix = sink._translate(nats.errors.TimeoutError(), started, "other")
+        assert not isinstance(suffix, PermanentSinkError)
+        theirs = sink._translate(nats.errors.TimeoutError(), started, "sha.other")
         assert isinstance(theirs, PermanentSinkError)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            VIOLATION_PUT.format(key="head.acme/widgets.main"),
+            # The server's own spelling, should a client version stop folding it.
+            'Permissions Violation for Publish to "$KV.ci-status.head.Acme/Widgets.Main"',
+        ],
+        ids=["client-folded", "server-case"],
+    )
+    def test_the_match_ignores_case(self, text):
+        """nats-py lowercases the server's text, so a mixed-case key still matches its own."""
+        sink = unit_sink()
+        started = time.monotonic()
+        sink._violation = (started + 0.01, text)
+        result = sink._translate(nats.errors.TimeoutError(), started, "head.Acme/Widgets.Main")
+        assert isinstance(result, PermanentSinkError)
+        other = sink._translate(nats.errors.TimeoutError(), started, "head.Acme/Widgets.Dev")
+        assert not isinstance(other, PermanentSinkError)
+
+    def test_a_violation_naming_no_key_is_connection_wide(self):
+        sink = unit_sink()
+        started = time.monotonic()
+        text = 'nats: permissions violation for publish to "$js.api.stream.msg.get.kv_ci-status"'
+        sink._violation = (started + 0.01, text)
+        result = sink._translate(nats.errors.TimeoutError(), started, "sha.mine")
+        assert isinstance(result, PermanentSinkError)
 
     def test_an_old_violation_does_not_make_a_timeout_permanent(self):
         sink = unit_sink()
@@ -535,6 +577,19 @@ def _server_config(port: int, store: Path) -> str:
         user("admin", None),
         user("doorman-direct", doorman_permissions(DIRECT_BUCKET, direct=True)),
         user("doorman-plain", doorman_permissions(PLAIN_BUCKET, direct=False)),
+        user(
+            "deny-one",
+            {
+                "publish": {
+                    **doorman_permissions(DIRECT_BUCKET, direct=True)["publish"],
+                    "deny": [
+                        f"$KV.{DIRECT_BUCKET}.{DENIED_KEY}",
+                        f"$JS.API.DIRECT.GET.KV_{DIRECT_BUCKET}.$KV.{DIRECT_BUCKET}.{DENIED_KEY}",
+                    ],
+                },
+                "subscribe": {"allow": ["_INBOX.>"]},
+            },
+        ),
         user(
             "lookup-only",
             {
@@ -834,6 +889,35 @@ class TestFailures:
         try:
             with pytest.raises(PermanentSinkError, match="permissions violation"):
                 await sink.deliver(status(), None)
+        finally:
+            await sink.aclose()
+
+    @pytest.mark.parametrize("guard", ["status_id", None], ids=["guarded-get", "put"])
+    async def test_a_denied_key_does_not_make_a_permitted_key_permanent(self, server, admin, guard):
+        """Two deliveries on one connection, one key denied: only that one is permanent.
+
+        The permitted key's own timeout is simulated, since a server can't be made to stall one
+        subject, but against the violation text the real server and client just produced.
+        """
+        sink = live_sink(
+            server, user="deny-one", key_template="t.{{ state }}", monotonic_field=guard
+        )
+        try:
+            started = time.monotonic()
+            denied, permitted = await asyncio.gather(
+                sink.deliver(status(state="denied", status_id=1), None),
+                sink.deliver(status(state="ok", status_id=1), None),
+                return_exceptions=True,
+            )
+            assert isinstance(denied, PermanentSinkError), denied
+            assert "permissions violation" in str(denied)
+            assert not isinstance(permitted, BaseException), permitted
+            assert sink._violation is not None
+            text = sink._violation[1]
+            form = VIOLATION_PUT if guard is None else VIOLATION_DIRECT_GET
+            assert text == form.format(key=DENIED_KEY).replace("ci-status", DIRECT_BUCKET)
+            slow = sink._translate(nats.errors.TimeoutError(), started, "t.ok")
+            assert not isinstance(slow, PermanentSinkError)
         finally:
             await sink.aclose()
 

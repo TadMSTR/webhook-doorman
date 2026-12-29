@@ -127,13 +127,17 @@ value that is not a JSON object carrying the field (written by something else, o
 guard was configured) is overwritten once. An event without a numeric `monotonic_field` is a
 permanent failure, not an unguarded write.
 
-**Use `tls://` when the NATS server is on another host.** `nats://` is plaintext, and the
-connection carries the password. The examples use `nats://nats:4222` because there the server is
-a container on the same Docker network as doorman.
+**Use `tls://` unless the NATS server is on doorman's container network.** `nats://` is
+plaintext, the connection carries the password, and nothing checks who answers it. The examples
+use `nats://nats:4222` because there the server is a container on the same Docker network as
+doorman. A port published on `127.0.0.1` is not the same: while the NATS container is stopped or
+restarting, any local user can bind it, and the sink's next retry sends the password there.
 
 **Failures.** No server, a timeout, a missing bucket or JetStream unavailable is retried. Bad
 credentials, a permissions violation, a refused key or a value over the server's size limit is
-permanent. Connect and request timeouts are `delivery.timeout_seconds`. The connection is opened
+permanent. A violation is charged to the delivery whose key its subject names (deliveries share
+one connection); one that names no key is taken as connection-wide. Connect and request timeouts
+are `delivery.timeout_seconds`. The connection is opened
 on the first delivery and reused. A dropped connection is replaced on the next delivery rather
 than reconnected in the background.
 

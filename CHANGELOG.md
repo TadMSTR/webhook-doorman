@@ -31,7 +31,9 @@ unchanged, and the database schema is unchanged.
   retries, then dead-letters. Credentials come from `user_env` and `password_env`. There is no
   anonymous mode, so an unset one disables the sink. A server URL carrying credentials (any
   `@`) is refused: at load for `servers`, at the first delivery for `servers_env`, which
-  `--check` cannot see. Only `nats://` and `tls://` are accepted. The README lists the NATS
+  `--check` cannot see. Only `nats://` and `tls://` are accepted; `nats://` is for a server on
+  doorman's container network only. A permissions violation is permanent, and on the shared
+  connection it is charged only to the delivery whose key it names. The README lists the NATS
   permissions the sink needs, traced against a real server. Validation does not make keys
   unique: a `.` inside a field can make two events render one key (docs/configuration.md).
 - **`nats` extra** (`pip install 'webhook-doorman[nats]'`, nats-py 2.17+). A config with a

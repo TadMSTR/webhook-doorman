@@ -31,8 +31,11 @@ A **permissions violation** is not an exception in nats-py. The server answers t
 callback records it, so a timeout that followed one is reported as the permanent failure it is,
 not retried five times as a slow server. The engine delivers concurrently over the one
 connection, so a violation that names another key's subject is not this delivery's: only one
-naming this key, or no `$KV.` subject at all (a connection-wide denial), makes a timeout
-permanent.
+whose subject ends in this key's `$KV.<bucket>.<key>` (a put, or a direct get, which carries
+the same subject as its suffix), or one that names no `$KV.` subject at all (a connection-wide
+denial, or a plain `STREAM.MSG.GET` read), makes a timeout permanent. nats-py lowercases every
+`-ERR` text before the callback sees it, so the match ignores case. Two keys that differ only in
+case therefore share a violation, which fails towards the DLQ, where an event can be replayed.
 """
 
 from __future__ import annotations
@@ -254,17 +257,24 @@ class NatsKvSink_:
         if "permissions violation" in text.lower():
             self._violation = (time.monotonic(), full[:_VIOLATION_MATCH_CHARS])
         # The class name and the server's text. Neither carries a credential: nats-py's errors
-        # never include the password, and a server URL with userinfo is refused at load.
+        # never include the password, and a server URL with userinfo is refused before connecting.
         log.warning("nats_kv_error", sink=self.name, error_type=type(exc).__name__, detail=text)
 
     async def _on_quiet(self) -> None:
         """Replace nats-py's default callbacks, which log through the stdlib at ERROR."""
 
     def _violation_is_ours(self, text: str, key: str | None) -> bool:
-        """Whether a recorded violation belongs to the delivery writing `key`."""
-        if '"$KV.' not in text:
-            return True  # not a put: a connection-wide denial (an inbox, the JetStream API)
-        return key is not None and f'"$KV.{self.spec.bucket}.{key}"' in text
+        """Whether a recorded violation belongs to the delivery writing `key`.
+
+        nats-py hands the callback the server's text lowercased (`nats: permissions violation for
+        publish to "$kv.<bucket>.<key>"`), so both sides are compared lowercased. A direct get's
+        subject is `$JS.API.DIRECT.GET.KV_<bucket>.$KV.<bucket>.<key>`: the key's subject is its
+        suffix, not its start, so the match is on `$kv.<bucket>.<key>` and the closing quote.
+        """
+        text = text.lower()
+        if "$kv." not in text:
+            return True  # no key subject: a connection-wide denial (an inbox, the JetStream API)
+        return key is not None and f'$kv.{self.spec.bucket}.{key}"'.lower() in text
 
     def _translate(self, exc: Exception, started: float, key: str | None = None) -> SinkError:
         """Map a nats-py failure onto the retry vocabulary."""

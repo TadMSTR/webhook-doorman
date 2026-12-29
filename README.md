@@ -150,8 +150,11 @@ chose, so a key is only as trustworthy as every holder of the webhook secret and
 can create a repository or push a branch the webhook covers. A `.` inside a field adds a token,
 so two different repo/branch pairs can render the same key. A reader must treat each value as
 untrusted, and `target_url` in particular as an untrusted link: allow `https://` (or a scheme
-list of your own) before rendering it. `nats://` is plaintext and carries the NATS password, so
-use it only to a server on the same host or container network, and `tls://` to anything else.
+list of your own) before rendering it. `nats://` is plaintext and carries the NATS password, and
+nothing checks who answers it, so use it only to a server on the same container network
+(`nats://nats:4222`) and `tls://`, with server verification, to anything else. That includes a
+port published on `127.0.0.1`: while the NATS container is stopped or restarting, any local user
+can bind that port, and the sink's next retry sends the password to it.
 
 **The NATS permissions the sink needs**, for a bucket named `<bucket>`. They were traced with
 `nats-server -DV` against nats-py 2.17, and `tests/test_nats_kv.py` runs as a user holding exactly
