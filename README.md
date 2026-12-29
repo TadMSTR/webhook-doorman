@@ -66,6 +66,7 @@ flowchart LR
     W --> S5[discord]
     W --> S6[slack]
     W --> S7[apprise]
+    W --> S8[nats_kv]
 ```
 
 The request handler's job ends at the database. Dispatch belongs to the worker, so a slow sink
@@ -79,7 +80,7 @@ cp config.example.yml config.yml && $EDITOR config.yml   # declare your sources 
 echo 'GITHUB_WEBHOOK_SECRET=...' > .env                  # secrets live here, never in YAML
 docker run --rm -p 127.0.0.1:8080:8080 \
   -v "$PWD/config.yml:/config/config.yml:ro" -v doorman-data:/data \
-  --env-file .env ghcr.io/tadmstr/webhook-doorman:0.7.1
+  --env-file .env ghcr.io/tadmstr/webhook-doorman:0.8.0
 ```
 
 `docker compose up -d` with the bundled `docker-compose.yml` does the same with hardened
@@ -96,6 +97,79 @@ documented in **[docs/configuration.md](docs/configuration.md)**. Worked configs
 ```bash
 webhook-doorman --config config.yml --check
 ```
+
+### Gitea CI status into a NATS key-value bucket
+
+The `gitea` parser and the `nats_kv` sink (0.8.0) turn Gitea's commit `status` and `push`
+webhooks into one key per commit status and one per branch head, in a JetStream KV bucket that a
+dashboard can read without a Gitea token. Gitea signs with `X-Gitea-Signature`, a lowercase hex
+HMAC-SHA256 of the body with no prefix, so no new verification strategy is involved:
+
+```yaml
+sources:
+  - name: gitea
+    path: /webhook/gitea
+    parser: gitea
+    verify: { strategy: hmac_sha256, header: X-Gitea-Signature, encoding: hex,
+              secret_env: GITEA_WEBHOOK_SECRET }
+    dedup: { id_header: X-Gitea-Delivery }
+    filter: { event_types: [status, push] }
+    sinks:
+      - { name: ci-sha, filter: { event_types: [status] } }
+      - { name: ci-head, filter: { event_types: [push] } }
+
+sinks:
+  - name: ci-sha
+    type: nats_kv
+    servers: nats://nats:4222
+    user_env: NATS_DOORMAN_USER
+    password_env: NATS_DOORMAN_PASSWORD
+    bucket: ci-status
+    key_template: "sha.{{ repo }}.{{ sha }}.{{ context }}"
+    value_fields: [state, target_url, status_id, updated_at]
+    monotonic_field: status_id     # a retried old status never overwrites a newer one
+  - name: ci-head
+    type: nats_kv
+    servers: nats://nats:4222
+    user_env: NATS_DOORMAN_USER
+    password_env: NATS_DOORMAN_PASSWORD
+    bucket: ci-status
+    key_template: "head.{{ repo }}.{{ branch }}"
+    value_fields: [after, pusher]
+```
+
+A `status` event names no branch, which is why there are two key families: a reader gets
+`head.<repo>.main`, then `sha.<repo>.<that sha>.>`. **The sink never creates the bucket.**
+Create it yourself (`nats kv add ci-status --history 1 --ttl 30d`), and a missing one retries and
+then dead-letters. Rendered keys are validated and a bad one is refused, never rewritten: see
+[the key rule](docs/configuration.md#nats-key-value-nats_kv). The payloads in the test suite
+follow Gitea 1.27's documented shapes. None of them was captured from a live server.
+
+**What the bucket holds is producer-supplied.** Every key and value comes from fields the sender
+chose, so a key is only as trustworthy as every holder of the webhook secret and every user who
+can create a repository or push a branch the webhook covers. A `.` inside a field adds a token,
+so two different repo/branch pairs can render the same key. A reader must treat each value as
+untrusted, and `target_url` in particular as an untrusted link: allow `https://` (or a scheme
+list of your own) before rendering it. `nats://` is plaintext and carries the NATS password, and
+nothing checks who answers it, so use it only to a server on the same container network
+(`nats://nats:4222`) and `tls://`, with server verification, to anything else. That includes a
+port published on `127.0.0.1`: while the NATS container is stopped or restarting, any local user
+can bind that port, and the sink's next retry sends the password to it.
+
+**The NATS permissions the sink needs**, for a bucket named `<bucket>`. They were traced with
+`nats-server -DV` against nats-py 2.17, and `tests/test_nats_kv.py` runs as a user holding exactly
+these:
+
+| Direction | Subject | Why |
+|---|---|---|
+| publish | `$JS.API.STREAM.INFO.KV_<bucket>` | looking the bucket up, once per connection |
+| publish | `$KV.<bucket>.>` | the write: put, create and compare-and-set update |
+| publish | `$JS.API.DIRECT.GET.KV_<bucket>.>` | reading the stored value, if the bucket has `allow_direct` (the `nats kv add` default) |
+| publish | `$JS.API.STREAM.MSG.GET.KV_<bucket>` | reading the stored value, if it does not (nats-py's `create_key_value` default) |
+| subscribe | `_INBOX.>` | replies to all of the above |
+
+Grant the one read subject your bucket uses. Without `monotonic_field` the sink never reads, and
+neither read subject is needed. Nothing in the list can create, delete or reconfigure a stream.
 
 ## Security model
 

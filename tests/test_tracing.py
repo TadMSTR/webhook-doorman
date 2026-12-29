@@ -389,7 +389,13 @@ class TestFastAPIDoesNotExportOnItsOwn:
         # test would be skipped as "already configured" and the assertion would pass vacuously.
         import fastapi.telemetry._runtime as fastapi_runtime
         from opentelemetry import trace as otel_trace
-        from opentelemetry._logs import _internal as otel_logs
+
+        # opentelemetry 1.46 moved the logs API to `opentelemetry.logs` and left `_logs` as a
+        # deprecated shim without `_internal`. The declared range admits both layouts.
+        try:
+            from opentelemetry.logs import _internal as otel_logs
+        except ImportError:
+            from opentelemetry._logs import _internal as otel_logs
         from opentelemetry.metrics import _internal as otel_metrics
 
         otel_trace._TRACER_PROVIDER = None

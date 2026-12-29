@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "webhook-doorman"
-version = "0.7.1"
+version = "0.8.0"
 description = "A fail-closed inbound webhook router: verify, persist, deliver."
 readme = "README.md"
 license = { text = "MIT" }
@@ -35,6 +35,9 @@ dependencies = [
     "fastapi>=0.115,<1",
     "httpx>=0.27,<1",
     "jinja2>=3.1.4,<4",
+    # Not imported here: FastAPI 0.143+ depends on it, so it is in every install already. The
+    # floor is the fix for CVE-2026-126360, so a pip install over an older copy upgrades it.
+    "opentelemetry-api>=1.45.2,<2",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.5,<3",
     "pyyaml>=6.0,<7",
@@ -45,7 +48,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Tracing is opt-in and stays out of the default install, which is nine dependencies with an
+# Tracing is opt-in and stays out of the default install, which is ten dependencies with an
 # argument for each. Nothing here is imported unless OTEL_EXPORTER_OTLP_ENDPOINT is set, and a
 # missing extra with that variable set is a boot warning rather than a crash — see tracing.py.
 # (`opentelemetry-api` itself is in every install regardless: FastAPI 0.143+ depends on it and
@@ -57,6 +60,14 @@ otel = [
     "opentelemetry-exporter-otlp-proto-http>=1.27,<2",
     "opentelemetry-instrumentation-fastapi>=0.48b0,<1",
     "opentelemetry-instrumentation-httpx>=0.48b0,<1",
+]
+
+# The `nats_kv` sink's client. An extra, like `otel`, so a deployment that never writes to NATS
+# does not install a NATS client; unlike `otel`, a config that uses the sink without the extra
+# fails at load rather than warning, because a configured sink that cannot run dead-letters every
+# event routed to it. nats-py itself has no required dependencies. The image installs it.
+nats = [
+    "nats-py>=2.17,<3",
 ]
 
 dev = [

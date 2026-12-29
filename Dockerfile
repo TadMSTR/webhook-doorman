@@ -18,7 +18,7 @@
 # This digest is an OCI image index covering linux/amd64 and linux/arm64 (verified), so the
 # multi-arch publish still resolves per-platform. Do not replace it with a single-platform
 # digest — that would break the arm64 leg.
-FROM python:3.14-slim@sha256:af8a5aa14780025dbfbcfbc81bd8a91ebd87711dd5b0f48ed71090949dd7cb1d AS builder
+FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS builder
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
@@ -45,14 +45,16 @@ COPY src ./src
 #
 # `[otel]` is included in the image so enabling tracing is one environment variable rather than
 # a derived image. An adopter who never sets OTEL_EXPORTER_OTLP_ENDPOINT pays image size and
-# nothing else — tracing.py imports none of it unless that variable is set.
+# nothing else — tracing.py imports none of it unless that variable is set. `[nats]` is there for
+# the same reason: nats-py is pure Python with no dependencies, and nothing imports it unless a
+# `nats_kv` sink delivers.
 #
 # The venv is created `--without-pip` and filled by the BUILDER's pip through `--python`. A pip
 # inside /opt/venv would ship: it is an installer the service never runs, and it vendors its own
 # certifi, urllib3, msgpack and setuptools, which scanners report and `pip-audit --path` does not
 # see. On the 0.6.0 image, 5 of Trivy's 6 fixable HIGH/CRITICAL findings were pip's vendored
 # copies (vikunja#1033).
-RUN uv export --frozen --no-dev --extra otel --no-emit-project \
+RUN uv export --frozen --no-dev --extra otel --extra nats --no-emit-project \
         --format requirements.txt -o /tmp/requirements.txt \
  && python -m venv --without-pip /opt/venv \
  && python -m pip --python /opt/venv/bin/python install --require-hashes --no-deps \
@@ -61,7 +63,7 @@ RUN uv export --frozen --no-dev --extra otel --no-emit-project \
 
 # --- runtime ----------------------------------------------------------------------------------
 # Same digest as the builder stage above, and it must stay that way — see the reasoning there.
-FROM python:3.14-slim@sha256:af8a5aa14780025dbfbcfbc81bd8a91ebd87711dd5b0f48ed71090949dd7cb1d AS runtime
+FROM python:3.14-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0 AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \

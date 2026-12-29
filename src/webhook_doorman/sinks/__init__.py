@@ -12,6 +12,7 @@ from ..config import (
     DiscordSink,
     HttpSink,
     MatrixSink,
+    NatsKvSink,
     NtfySink,
     SinkSpec,
     SlackSink,
@@ -28,6 +29,7 @@ from .implementations import (
     SlackWebhookSink,
     VikunjaTaskSink_,
 )
+from .nats_kv import NatsKvSink_
 
 _BUILDERS = {
     MatrixSink: MatrixMessageSink,
@@ -39,13 +41,25 @@ _BUILDERS = {
     AppriseSink: AppriseNotifySink,
 }
 
+#: Sinks that hold a connection of their own rather than using the engine's HTTP client, and so
+#: need the delivery timeout handed to them. An HTTP sink gets it from the shared client.
+_CONNECTED_BUILDERS = {
+    NatsKvSink: NatsKvSink_,
+}
 
-def build_sink(spec: SinkSpec, secrets: dict[str, str]) -> Sink:
+
+def build_sink(spec: SinkSpec, secrets: dict[str, str], *, timeout_seconds: float = 10.0) -> Sink:
     """Instantiate the sink a config entry describes.
+
+    `timeout_seconds` is `delivery.timeout_seconds`, used only by a sink that opens its own
+    connection.
 
     Raises:
         ConfigError: no implementation is registered for this spec type. Startup-time only.
     """
+    connected = _CONNECTED_BUILDERS.get(type(spec))
+    if connected is not None:
+        return connected(spec, secrets, timeout_seconds=timeout_seconds)
     builder = _BUILDERS.get(type(spec))
     if builder is None:
         raise ConfigError(f"sink {spec.name!r}: no implementation for type {spec.type!r}")

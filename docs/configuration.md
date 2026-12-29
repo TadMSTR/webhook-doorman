@@ -58,6 +58,7 @@ See [`config.example.yml`](../config.example.yml) for a fully commented file and
 | `discord` | **`webhook_url_env`** | mentions disabled on every message; 2000-char truncation |
 | `slack` | **`webhook_url_env`** | `&<>` escaped in interpolated values |
 | `apprise` | `key_env` | `url`/`url_env` is the apprise-api base; 204 and 424 dead-letter; escaping follows `body_format` |
+| `nats_kv` | `user_env`, `password_env` | not HTTP: one key per event in a JetStream KV bucket; needs the `nats` extra; see below |
 
 Discord and Slack take `webhook_url_env` rather than `url`/`url_env`, and have no inline form:
 their webhook URL embeds its own token, so the URL *is* the credential and belongs in the
@@ -76,6 +77,88 @@ rule. `ARCHITECTURE.md` has the reasoning. That escape covers raw HTML (`<` and 
 syntax (`\`, `[` and `]`, so link and image syntax in a value stays text). It cannot cover a
 value the template places inside a link target, as in `[details]({{ url }})`: don't put
 untrusted values there.
+
+### NATS key-value (`nats_kv`)
+
+Writes one key per event into an existing JetStream key-value bucket. Install it with
+`pip install 'webhook-doorman[nats]'` (the image has it). A config that uses the sink without the
+extra fails `--check` and startup.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `servers` / `servers_env` | exactly one | comma-separated `nats://` or `tls://` URLs. A URL with credentials in it (any `@`) is refused: use the two fields below. `servers` is checked at load; a `servers_env` value is checked at the first delivery, so a bad one dead-letters and `--check` does not see it. `ws://` and `wss://` are not accepted: nats-py's websocket transport needs aiohttp, which the `nats` extra does not install |
+| `user_env`, `password_env` | yes | the NATS user. No anonymous mode: an unset variable disables the sink, and `/health` says which |
+| `bucket` | yes | letters, digits, `_` and `-`. **Never created**: a missing bucket retries, then dead-letters |
+| `key_template` | yes | Jinja, rendered against the event like any other template, then validated |
+| `value_fields` | yes | the context fields written as the value: `json.dumps({field: value, ...})`. There is no value template |
+| `monotonic_field` | no | one of `value_fields`, numeric. A put whose value is not greater than the stored one is skipped |
+
+**The key rule.** The rendered key must be a plain NATS KV key: only `-/_=.a-zA-Z0-9`, at most
+1024 bytes, no empty token (a leading, trailing or doubled `.`), and not starting with `_kv`. A key
+that breaks the rule is a permanent failure, so it goes to the DLQ with the reason. It is never
+rewritten into a different key. The fields a template interpolates are producer-supplied, so
+the rule stops a wildcard (`*`, `>`) or an empty token. **It does not make keys unique**: see
+the `.` bullet below.
+
+What that means in practice:
+
+- **`/` is kept.** It is legal in a key and is not a token separator, so
+  `sha.acme/widgets.<sha>.ci/woodpecker/push/woodpecker` is one key with four tokens.
+- **`.` in a field adds a token, so two events can render the same key.** `.` is legal in
+  Gitea repository names, branch names and status contexts. Repo `acme/my.lib` on branch `main`
+  and repo `acme/my` on branch `lib.main` both render `head.acme/my.lib.main`, and the second
+  overwrites the first. A key is therefore only as trustworthy as every holder of the webhook
+  secret and every user who can create a repository or push a branch the webhook covers. A
+  reader that splits on `.` cannot recover the fields.
+- **A space, or anything else outside the set, is refused.** GitHub-style contexts such as
+  `CI / build (push)` dead-letter. If you want them stored, transform the field in the template
+  yourself (`{{ context | replace(' ', '_') | replace('(', '') | replace(')', '') }}` turns
+  `CI / build (push)` into `CI_/_build_push`). Then the change is your decision, written in
+  your config, not a substitution the sink makes without telling anyone.
+- **An empty field makes an empty token**, which is refused. A tag push has an empty `branch`,
+  so `head.{{ repo }}.{{ branch }}` refuses it rather than recording a tag under a branch key.
+
+**The monotonic guard** is a compare-and-set on the key's revision. The sink reads the current
+value, skips the put if the stored `monotonic_field` is at least the new one, and otherwise
+writes on condition that the key is still at the revision it read. A conflict re-reads once,
+then retries through the normal backoff. A skip is a successful delivery logged with
+`note: stale: kept rev <n>` and counted in `webhook_doorman_sink_stale_total{sink}`. A stored
+value that is not a JSON object carrying the field (written by something else, or before the
+guard was configured) is overwritten once. An event without a numeric `monotonic_field` is a
+permanent failure, not an unguarded write.
+
+**Use `tls://` unless the NATS server is on doorman's container network.** `nats://` is
+plaintext, the connection carries the password, and nothing checks who answers it. The examples
+use `nats://nats:4222` because there the server is a container on the same Docker network as
+doorman. A port published on `127.0.0.1` is not the same: while the NATS container is stopped or
+restarting, any local user can bind it, and the sink's next retry sends the password there.
+
+**Failures.** No server, a timeout, a missing bucket or JetStream unavailable is retried. Bad
+credentials, a permissions violation, a refused key or a value over the server's size limit is
+permanent. A violation is charged to the delivery whose key its subject names (deliveries share
+one connection); one that names no key is taken as connection-wide. Connect and request timeouts
+are `delivery.timeout_seconds`. The connection is opened
+on the first delivery and reused. A dropped connection is replaced on the next delivery rather
+than reconnected in the background.
+
+The permissions the sink's NATS user needs are listed, traced, in the
+[README](../README.md#gitea-ci-status-into-a-nats-key-value-bucket).
+
+### Parsers
+
+| Parser | Events | Context |
+|---|---|---|
+| `generic` (default) | any | `payload`, the whole decoded body |
+| `github` | newly opened issues and PRs | `repo`, `number`, `title`, `url`, `author`, `body`, `kind` |
+| `vikunja` | task events | `title`, `task_id`, `done` |
+| `grafana` | Alertmanager-shaped alerts | `status`, `title`, `message`, `alert_count`, `firing_count`, `external_url` |
+| `gitea` | `status` | `repo`, `sha`, `state`, `context`, `target_url`, `description`, `status_id`, `updated_at`, `sender` |
+| `gitea` | `push` | `repo`, `ref`, `branch` (empty for a tag), `after`, `before`, `pusher` |
+
+The `gitea` parser takes the event name from `X-Gitea-Event-Type`, then `X-Gitea-Event`, never
+from the body. Any other Gitea event gets `repo` and a summary. Every text field it exposes is
+marked untrusted (`status_id` is an integer or absent, and fencing applies to text). A field of the wrong type is dropped, not coerced: a string `id` is not a
+`status_id`.
 
 ### Per-sink filters
 

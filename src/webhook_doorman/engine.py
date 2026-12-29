@@ -93,7 +93,11 @@ class Engine:
                 # Not built, and not silently skipped either: a delivery routed here will fail
                 # permanently and land in the DLQ, which is visible. Dropping it would not be.
                 continue
-            self._sinks[name] = build_sink(state.config, self.resolved.secrets)
+            self._sinks[name] = build_sink(
+                state.config,
+                self.resolved.secrets,
+                timeout_seconds=self.config.delivery.timeout_seconds,
+            )
 
         requeued = await self.store.requeue_incomplete()
         if requeued:
@@ -119,6 +123,18 @@ class Engine:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._tasks.clear()
+
+        # A sink that holds its own connection (`nats_kv`) closes it here. Duck-typed on
+        # purpose: the engine does not know sink types, only that some have something to close.
+        for name, sink in self._sinks.items():
+            aclose = getattr(sink, "aclose", None)
+            if aclose is None:
+                continue
+            try:
+                await aclose()
+            except Exception as exc:
+                log.warning("sink_close_failed", sink=name, error_type=type(exc).__name__)
+        self._sinks.clear()
 
         if self._client is not None:
             await self._client.aclose()
@@ -632,6 +648,7 @@ class Engine:
                 event_id=event.id,
                 code=outcome.response_code,
                 latency_ms=outcome.latency_ms,
+                note=outcome.note,
             )
             self._observe_latency(delivery.sink, outcome.latency_ms)
             METRICS.increment(

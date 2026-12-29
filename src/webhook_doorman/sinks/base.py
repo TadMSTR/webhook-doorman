@@ -43,6 +43,12 @@ class DeliveryOutcome:
 
     response_code: int | None
     latency_ms: int
+    note: str | None = None
+    """Why a delivered outcome did less than a plain send, for the log line. `None` usually.
+
+    For a deliberate no-op that is not a failure, such as `nats_kv` skipping a stale put. It is
+    ours, never the destination's.
+    """
 
 
 class Disposition(Enum):

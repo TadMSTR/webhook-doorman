@@ -204,7 +204,7 @@ The obvious way to add Apprise support is to import it. Rejected for two reasons
 which would be sufficient:
 
 * **Dependency weight.** The library carries 100+ notification plugins and their transitive
-  dependencies. This is a nine-dependency service whose value is a small auditable verification
+  dependencies. This is a ten-dependency service whose value is a small auditable verification
   path, and the supply-chain surface of a notification router should not exceed the surface of
   the thing it is protecting. The same reasoning rejects a scripting engine, above.
 * **It is synchronous.** The `Sink` protocol hands every sink a shared `httpx.AsyncClient`,
@@ -257,7 +257,7 @@ intended outcome and it is why 0.3.0 is a minor release rather than a patch.
 ### No `prometheus_client` dependency
 
 `/metrics` emits the Prometheus text exposition format by hand, in `metrics.py`. The format is a
-few lines of string formatting, the default install is nine dependencies with an argument for
+few lines of string formatting, the default install is ten dependencies with an argument for
 each, and a client library would earn its place only if we needed a multiprocess collector or
 the protobuf format. We need neither.
 

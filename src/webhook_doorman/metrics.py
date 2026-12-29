@@ -118,6 +118,11 @@ _HELP: Mapping[str, tuple[str, str]] = {
         "counter",
         "Delivery attempts by sink and settled outcome.",
     ),
+    "webhook_doorman_sink_stale_total": (
+        "counter",
+        "Puts a sink with a monotonic guard skipped because the stored value was as new or "
+        "newer. Counted inside 'delivered': non-zero means deliveries arrive out of order.",
+    ),
     "webhook_doorman_delivery_latency_seconds": (
         "histogram",
         "Delivery attempt latency, including attempts that failed.",
@@ -220,6 +225,7 @@ class Metrics:
         untrusted_sources: Iterable[str] = (),
         detector_enabled: bool = False,
         filtered_routes: Iterable[tuple[str, str]] = (),
+        guarded_sinks: Iterable[str] = (),
     ) -> None:
         """Create every config-derived series at zero.
 
@@ -239,6 +245,8 @@ class Metrics:
                 created only then, for the same reason.
             filtered_routes: `(source, sink)` pairs whose route has a filter. Only these can
                 refuse a delivery, so only these get `deliveries_filtered_total` series.
+            guarded_sinks: sinks with a monotonic guard (`nats_kv` with `monotonic_field`).
+                Only these can skip a stale put, so only these get `sink_stale_total`.
         """
         for source, strategy in sources.items():
             self.increment("webhook_doorman_events_received_total", 0.0, source=source)
@@ -279,6 +287,8 @@ class Metrics:
                     sink=sink,
                     reason=reason,
                 )
+        for sink in guarded_sinks:
+            self.increment("webhook_doorman_sink_stale_total", 0.0, sink=sink)
         for sink in sinks:
             for outcome in DELIVERY_OUTCOMES:
                 self.increment(

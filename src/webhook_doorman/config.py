@@ -20,9 +20,12 @@ not take the whole router down.
 
 from __future__ import annotations
 
+import importlib.util
 import ipaddress
+import re
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -518,8 +521,139 @@ class AppriseSink(_SinkBase, _EndpointMixin):
     tag: str | None = None
 
 
+#: A JetStream bucket name, as the server accepts it. Anchored by `fullmatch` at every use.
+NATS_BUCKET_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+#: `ws://` and `wss://` are left out: nats-py's websocket transport needs aiohttp, which the
+#: `nats` extra does not install, so such a URL would load and then fail every delivery.
+_NATS_SCHEMES = frozenset({"nats", "tls"})
+
+
+def nats_server_urls(value: str) -> list[str]:
+    """Split and check a comma-separated NATS server list. Raises ValueError on a bad entry.
+
+    **A URL carrying credentials is refused.** nats-py reads `nats://user:pass@host` as the
+    connection's credentials, which would make the URL itself a secret: it could not be written
+    inline, and an error message quoting it would quote the password. The credentials have their
+    own `*_env` fields, so there is no reason to accept them here. Any `@` in the URL is
+    refused, before the URL is parsed: a password holding `/`, `?` or `#` ends `urlsplit`'s
+    authority early and leaves the `@` in the path, query or fragment.
+
+    **No message repeats the URL**, because when this runs on a `servers_env` value the URL came
+    from the environment. That includes `urlsplit`'s own errors, which quote the netloc, so a
+    parse failure (a bad host, a port that is not a number or is out of range) is re-raised with
+    a fixed message. The port is read here so it fails at load, not at the first delivery.
+    """
+    urls = [part.strip() for part in value.split(",") if part.strip()]
+    if not urls:
+        raise ValueError("no NATS server URL given")
+    for url in urls:
+        if "@" in url:
+            raise ValueError(
+                "a server URL must not carry credentials; use user_env and password_env"
+            )
+        try:
+            parts = urlsplit(url)
+            parts.port  # noqa: B018 - raises ValueError on a bad or out-of-range port
+        except ValueError:
+            raise ValueError("a server URL is malformed (its host or port)") from None
+        if parts.scheme not in _NATS_SCHEMES or not parts.hostname:
+            raise ValueError(
+                f"each server must be a {'/'.join(sorted(_NATS_SCHEMES))}:// URL with a host"
+            )
+    return urls
+
+
+class NatsKvSink(_SinkBase):
+    """Write one key per event into a NATS JetStream key-value bucket.
+
+    The key comes from `key_template` and is validated after rendering (see
+    `sinks.nats_kv.check_key`). The value is JSON **built, not templated**: an object of the
+    `value_fields` named here, read from the event's context. A value template would put the
+    escaping of every quote and newline in a status description on the operator.
+
+    **The bucket is never created.** A missing bucket is a delivery failure that retries and then
+    dead-letters, naming the bucket. Provisioning it (and its history, TTL and replication) is
+    the operator's decision, and the NATS user this sink connects as should not hold the stream
+    admin rights creating it would need.
+
+    `monotonic_field`, when set, names a numeric field of the value. A put whose value is not
+    greater than the stored one is skipped as stale, so a retried old event cannot overwrite a
+    newer one. The compare and the write are one compare-and-set on the key's revision.
+
+    `servers` / `servers_env`: exactly one, a comma-separated list of `nats://` or `tls://`
+    URLs. A URL is not a secret, but it is topology, hence the `_env` form.
+    """
+
+    type: Literal["nats_kv"]
+    servers: str | None = None
+    servers_env: str | None = None
+    user_env: str
+    password_env: str
+    bucket: str
+    key_template: str
+    value_fields: list[str]
+    monotonic_field: str | None = None
+
+    @field_validator("user_env", "password_env", "key_template")
+    @classmethod
+    def _non_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("must not be blank")
+        return v
+
+    @field_validator("bucket")
+    @classmethod
+    def _bucket_name(cls, v: str) -> str:
+        if not NATS_BUCKET_RE.fullmatch(v):
+            raise ValueError(f"{v!r} is not a bucket name (letters, digits, '_' and '-' only)")
+        return v
+
+    @field_validator("value_fields")
+    @classmethod
+    def _fields(cls, v: list[str]) -> list[str]:
+        if not v:
+            raise ValueError("must name at least one field")
+        if any(not name.strip() for name in v):
+            raise ValueError("field names must not be blank")
+        repeated = sorted({n for n in v if v.count(n) > 1})
+        if repeated:
+            raise ValueError(f"field(s) {repeated} listed more than once")
+        return v
+
+    @model_validator(mode="after")
+    def _consistent(self):
+        if bool(self.servers) == bool(self.servers_env):
+            raise ValueError("set exactly one of 'servers' or 'servers_env'")
+        if self.servers:
+            nats_server_urls(self.servers)
+        if self.monotonic_field is not None and self.monotonic_field not in self.value_fields:
+            raise ValueError(
+                f"monotonic_field {self.monotonic_field!r} must be one of value_fields, so the "
+                f"stored value carries what the next put is compared against"
+            )
+        if self.agent_readable:
+            # Fencing wraps a field in markers, and a fenced field rendered into the key would
+            # make every key invalid. Fence where an agent reads the value, not here.
+            raise ValueError("agent_readable is not supported on a nats_kv sink")
+        if importlib.util.find_spec("nats") is None:
+            # A startup failure, not a boot warning: a sink that is configured and cannot run
+            # would dead-letter every event routed to it.
+            raise ValueError(
+                "the nats_kv sink needs the 'nats' extra: pip install 'webhook-doorman[nats]'"
+            )
+        return self
+
+
 SinkSpec = Annotated[
-    MatrixSink | NtfySink | VikunjaTaskSink | HttpSink | DiscordSink | SlackSink | AppriseSink,
+    MatrixSink
+    | NtfySink
+    | VikunjaTaskSink
+    | HttpSink
+    | DiscordSink
+    | SlackSink
+    | AppriseSink
+    | NatsKvSink,
     Field(discriminator="type"),
 ]
 
